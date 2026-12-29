@@ -342,9 +342,9 @@
 </div>
 <div id="sheet" hidden></div>
 <div id="toast" hidden role="status" aria-live="polite"></div>
-<script src="pfpro.js?v=20261110-1023"></script>
+<script src="pfpro.js?v=20261230-0145"></script>
 <script>
-const APP_VERSION = "20261110-1023";
+const APP_VERSION = "20261230-0145";
 const REQUIRES_BACKEND = "20261020-1715";
 
 /*__PURE_START__*/
@@ -1322,8 +1322,8 @@ function renderPfReadBanner() {
   const clock = formatTaipeiClock(state.pfExternalAt);
   const when = clock ? clock + " 的快取（台北時間）" : "這台手機上的快取";
   let text = "正在顯示 " + when + "。";
-  if (failed && usingCache) text = "PF Pro 明細讀取失敗，改顯示 " + when + "。" + (state.pfExternalError && state.pfExternalError !== "沒有網路" ? "（" + state.pfExternalError + "）" : "");
-  else if (failed) text = "PF Pro 明細讀取失敗" + (state.pfExternalError ? "：" + state.pfExternalError : "") + "。這台手機沒有可用的快取。";
+  if (failed && usingCache) text = "記帳署資料暫時讀不到，改顯示 " + when + "。";
+  else if (failed) text = "記帳署資料暫時讀不到。";
   else if (missing) text = state.pfExternalError || "還沒讀到 PF Pro 明細。";
   return el("div", { class: failed ? "banner bad" : "banner", id: "pf-read-banner" },
     text,
@@ -2172,6 +2172,17 @@ function pfAccountCacheStale() {
   return !PfPro.accountCacheFresh(localStorage.getItem("pfAccountsAt"), Date.now());
 }
 
+function bkReadRange() {
+  const current = localISODate(new Date()).slice(0, 7);
+  const months = [];
+  for (let i = 0; i < 12; i++) months.push(PfPro.shiftMonthKey(current, -i));
+  months.push(PfPro.shiftMonthKey(current, 1));
+  [state.month, state.statsMonth, state.day && String(state.day).slice(0, 7)].forEach((key) => {
+    if (key && /^\d{4}-\d{2}$/.test(key)) months.push(key);
+  });
+  return PfPro.bkRangeForMonths(months);
+}
+
 function loadPfExternalCache() {
   try {
     const parsed = JSON.parse(localStorage.getItem("pfExternalTxs") || "[]");
@@ -2195,7 +2206,7 @@ function storePfExternalCache(rows) {
   localStorage.setItem("pfExternalTxsAt", at);
   state.pfExternalRaw = list;
   state.pfExternalAt = at;
-  state.pfExternalCapped = list.length >= 200;
+  state.pfExternalCapped = false;
   state.pfExternalSource = "fresh";
   state.pfExternalError = "";
   return list;
@@ -2691,6 +2702,9 @@ async function pfGet(q, creds, extra) {
   url.searchParams.set("q", q);
   url.searchParams.set("token", auth.token);
   if (extra && extra.limit != null && extra.limit !== "") url.searchParams.set("limit", String(extra.limit));
+  ["from", "to", "account_id", "request_id_prefix", "date", "amount"].forEach((key) => {
+    if (extra && extra[key] != null && extra[key] !== "") url.searchParams.set(key, String(extra[key]));
+  });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PfPro.PF_GET_TIMEOUT_MS);
   let response;
@@ -2934,9 +2948,14 @@ function notePfReadFailure(error, kind) {
 async function fetchPfExternal() {
   if (state.mode !== "pfpro") return state.pfExternalRaw || [];
   if (!navigator.onLine) throw new Error("沒有網路");
-  const data = await pfGet("transactions", null, { limit: 200 });
+  // 記帳署 rows only: q=transactions&request_id_prefix=bk-&from=&to= over the months in view.
+  const range = bkReadRange();
+  const data = await pfGet("transactions", null, { limit: 200, request_id_prefix: "bk-", from: range.from, to: range.to });
   if (!data || !Array.isArray(data.transactions)) throw new Error("PF Pro 沒有回傳明細");
-  return storePfExternalCache(data.transactions);
+  const fresh = data.transactions.filter((row) => PfPro.isBkRequestId(row && row.request_id));
+  const merged = PfPro.mergeBkRange(loadPfExternalCache(), fresh, range.from, range.to);
+  state.pfBkRange = range;
+  return storePfExternalCache(merged);
 }
 
 async function fetchPfBalances() {
@@ -3478,6 +3497,7 @@ function renderForm() {
     el("div", { id: "pad", class: "pad" }, ["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "←"].map((key) =>
       el("button", { type: "button", onClick: () => { pushDigit(key); paintAmount(); paintFormError(""); } }, key))),
     el("p", { id: "form-error", class: "bad" }),
+    el("div", { id: "dup-warning", class: "banner bad", hidden: true }),
     el("button", { type: "button", class: "primary", id: "save-tx", onClick: go(saveForm) }, form.editing ? "儲存修改" : "記上一筆"),
     form.editing ? el("button", { type: "button", class: "danger", onClick: go(() => removeTx(form.uid)) }, "刪除這筆") : null);
   return sheetFrame(form.editing ? "編輯" : "記一筆", body, footer);
@@ -3900,6 +3920,16 @@ async function saveForm() {
       createdAt: state.form.createdAt || now,
       modifiedAt: now,
     });
+    if (pfActive() && !state.form.editing && !state.form.dupOverride) {
+      const dups = await findBkDuplicates(row);
+      if (dups.length) {
+        state.form.saving = false;
+        if (button) { button.disabled = false; button.textContent = state.form.type === "advance" ? "記一筆代墊" : "記上一筆"; }
+        state.form.dupWarning = dups;
+        paintDupWarning();
+        return;
+      }
+    }
     const result = await commit({ op: "upsertTx", row: row });
     if (pfActive()) localStorage.setItem("pfLastAccountId", row.accountId);
     else localStorage.setItem("lastAccountId", row.accountId);
@@ -3923,6 +3953,33 @@ async function saveForm() {
     if (button) { button.disabled = false; button.textContent = state.form.type === "advance" ? "記一筆代墊" : (state.form.editing ? "儲存修改" : "記上一筆"); }
     paintFormError(messageOf(error));
   }
+}
+
+// Ask PF Pro q=dupcheck for 記帳署 (bk-) rows on the same day, same amount, same account.
+// Any failure means no warning: saving must keep working.
+async function findBkDuplicates(row) {
+  if (!navigator.onLine || !row || !row.date || !(Number(row.amount) > 0)) return [];
+  try {
+    const data = await pfGet("dupcheck", null, { date: row.date, amount: String(row.amount), account_id: row.accountId || "" });
+    return PfPro.bkDuplicates(data && data.matches, { date: row.date, amount: row.amount, accountId: row.accountId });
+  } catch (error) {
+    return [];
+  }
+}
+
+function paintDupWarning() {
+  const dups = state.form && state.form.dupWarning;
+  const host = document.getElementById("dup-warning");
+  if (!host) return;
+  host.replaceChildren();
+  if (!dups || !dups.length) { host.hidden = true; return; }
+  host.hidden = false;
+  const first = dups[0];
+  host.append(
+    el("p", {}, "記帳署已經記過同一天、同金額、同帳戶的帳：" + (first.category || "") + " " + formatMoney(Math.abs(Number(first.amount) || 0)) + " 元" + (first.description ? "（" + first.description + "）" : "") + "。可能重複了。"),
+    el("div", { class: "row" },
+      el("button", { type: "button", class: "secondary", id: "dup-cancel", onClick: () => { state.form.dupWarning = null; paintDupWarning(); } }, "先不要記"),
+      el("button", { type: "button", class: "primary", id: "dup-override", onClick: () => { state.form.dupOverride = true; state.form.dupWarning = null; saveForm(); } }, "仍然記上")));
 }
 
 async function removeTx(uid) {
@@ -4201,7 +4258,7 @@ function renderDetail(uid) {
       detailRow("帳戶", displayAccountName(tx.accountId)),
       detailRow("備註", tx.memo),
       el("p", { class: "muted" }, book
-        ? "這筆由記帳署寫入 PF Pro。這裡只顯示，不會改、不會刪，也不會寫進試算表。"
+        ? "請找記帳署修改。這筆由記帳署寫入 PF Pro，這裡只顯示，不能修改或刪除。"
         : "這筆從 PF Pro 讀入，不是記帳署的帳。這裡只顯示，不會改、不會刪，也不會寫進試算表。")));
   }
   const items = state.data.receiptItems.filter((item) => String(item.invoiceId) === String(tx.invoiceId || ""));

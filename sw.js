@@ -1,5 +1,5 @@
 /* CostCode PWA cache. Bump this name with APP_VERSION so installed phones drop the old copy. */
-const CACHE = "costcode-20261110-1023";
+const CACHE = "costcode-20261230-0145";
 const FILES = [
   "./index.html",
   "./pfpro.js",
