@@ -1001,6 +1001,8 @@
       if (status === "void" || String(row.voided_at || "").trim()) return;
       var requestId = String(row.request_id || "").trim();
       if (/^cc-/i.test(requestId)) return;
+      // 2026-12-30: only 記帳署 rows (request_id bk-) are merged in.
+      if (!/^bk-/i.test(requestId)) return;
       var txnId = String(row.txn_id || "").trim();
       if (!txnId || remembered[txnId] || seen[txnId]) return;
       var accountId = String(row.account_id || "").trim();
@@ -1047,6 +1049,69 @@
       });
     });
     return out;
+  }
+
+  function isBkRequestId(value) {
+    return /^bk-/i.test(String(value || "").trim());
+  }
+
+  function monthEndDay(monthKey) {
+    var parts = String(monthKey || "").split("-").map(Number);
+    if (!(parts[0] > 0 && parts[1] >= 1 && parts[1] <= 12)) return "";
+    var last = new Date(Date.UTC(parts[0], parts[1], 0)).getUTCDate();
+    return String(monthKey).slice(0, 7) + "-" + String(last).padStart(2, "0");
+  }
+
+  // Range covering the given YYYY-MM months, for q=transactions&request_id_prefix=bk-&from=&to=.
+  function bkRangeForMonths(monthKeys) {
+    var keys = (monthKeys || []).map(function (k) { return String(k || "").slice(0, 7); })
+      .filter(function (k) { return /^\d{4}-\d{2}$/.test(k); }).sort();
+    if (!keys.length) return null;
+    return { from: keys[0] + "-01", to: monthEndDay(keys[keys.length - 1]) };
+  }
+
+  function shiftMonthKey(monthKey, delta) {
+    var parts = String(monthKey || "").split("-").map(Number);
+    var d = new Date(Date.UTC(parts[0], parts[1] - 1 + delta, 1));
+    return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0");
+  }
+
+  // Merge freshly read bk- rows for [from, to] into the cached rows: rows inside the
+  // range are replaced by the fresh read (so voids disappear), rows outside are kept.
+  function mergeBkRange(cached, fresh, from, to) {
+    var out = [];
+    var seen = {};
+    (fresh || []).forEach(function (row) {
+      var id = String(row && row.txn_id || "").trim();
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      out.push(row);
+    });
+    (cached || []).forEach(function (row) {
+      var id = String(row && row.txn_id || "").trim();
+      var date = String(row && row.date || "").slice(0, 10);
+      if (!id || seen[id]) return;
+      if (from && to && date >= from && date <= to) return;
+      seen[id] = true;
+      out.push(row);
+    });
+    return out;
+  }
+
+  // dupcheck matches -> 記帳署 rows on the same day, same account, same absolute amount.
+  function bkDuplicates(matches, entry) {
+    var e = entry || {};
+    var date = String(e.date || "").slice(0, 10);
+    var account = String(e.accountId || "").trim();
+    var amount = Math.round(Math.abs(Number(e.amount) || 0) * 100);
+    if (!date || !(amount > 0)) return [];
+    return (matches || []).filter(function (m) {
+      if (!m || !isBkRequestId(m.request_id)) return false;
+      if (String(m.status || "active").toLowerCase() === "void") return false;
+      if (String(m.date || "").slice(0, 10) !== date) return false;
+      if (account && String(m.account_id || "").trim() !== account) return false;
+      return Math.round(Math.abs(Number(m.amount) || 0) * 100) === amount;
+    });
   }
 
   function categoryName(categories, id, level) {
@@ -1434,7 +1499,18 @@
     var identifiedIds = identified.map(function (row) { return row.txnId; });
     var byTxn = {};
     identified.forEach(function (row) { byTxn[row.txnId] = row; });
-    check("記帳署身份", identified.length === 4 && identifiedIds.join(",") === "A,B,C,D" && byTxn.A.bookkeeping === true && byTxn.A.pfExternal === true && byTxn.B.bookkeeping === true && byTxn.B.createdBy === "記帳署" && byTxn.C.bookkeeping === true && byTxn.C.memo.indexOf("[記帳署]") === 0 && byTxn.D.bookkeeping === false && byTxn.D.pfExternal === true && byTxn.D.externalTitle === "購物" && !identified.some(function (row) { return row.txnId === "E" || row.txnId === "F" || row.txnId === "G" || row.txnId === "H"; }), JSON.stringify(identified));
+    check("記帳署身份", identified.length === 1 && identifiedIds.join(",") === "A" && byTxn.A.bookkeeping === true && byTxn.A.pfExternal === true && !identified.some(function (row) { return ["B", "C", "D", "E", "F", "G", "H"].indexOf(row.txnId) >= 0; }), JSON.stringify(identified));
+    var dupMatches = [
+      { txn_id: "F1", date: "2026-12-29", account_id: "ACC-CC-FUBON-WORLD", amount: -12741, status: "active", request_id: "bk-20261229-flight1" },
+      { txn_id: "F2", date: "2026-12-28", account_id: "ACC-CC-FUBON-WORLD", amount: -12741, status: "active", request_id: "bk-near" },
+      { txn_id: "F3", date: "2026-12-29", account_id: "ACC-FUBON-TWD", amount: -12741, status: "active", request_id: "bk-other-acct" },
+      { txn_id: "F4", date: "2026-12-29", account_id: "ACC-CC-FUBON-WORLD", amount: -12741, status: "active", request_id: "cc-same" },
+      { txn_id: "F5", date: "2026-12-29", account_id: "ACC-CC-FUBON-WORLD", amount: -12741, status: "void", request_id: "bk-void" }
+    ];
+    var dupHit = bkDuplicates(dupMatches, { date: "2026-12-29", amount: 12741, accountId: "ACC-CC-FUBON-WORLD" });
+    var rng = bkRangeForMonths(["2026-12", "2026-11", "2027-02"]);
+    var mergedRange = mergeBkRange([{ txn_id: "OLD", date: "2026-10-05" }, { txn_id: "GONE", date: "2026-12-03" }, { txn_id: "KEEP", date: "2026-12-04" }], [{ txn_id: "KEEP", date: "2026-12-04" }], "2026-12-01", "2026-12-31");
+    check("記帳署重複檢查", dupHit.length === 1 && dupHit[0].txn_id === "F1" && rng.from === "2026-11-01" && rng.to === "2027-02-28" && shiftMonthKey("2026-01", -1) === "2025-12" && mergedRange.map(function (r) { return r.txn_id; }).join(",") === "KEEP,OLD", JSON.stringify([dupHit, rng, mergedRange]));
     var arHidden = externalLedgerRows([
       { txn_id: "AR1", date: "2026-11-02", account_id: AR_FRIENDS, txn_type: "transfer_in", category: "transfer", amount: 40, currency: "TWD", flow_class: "internal", description: "代墊腿", status: "active", request_id: "bk-ar", created_by: "記帳署" },
       { txn_id: "AR2", date: "2026-11-02", account_id: AR_FRIENDS, txn_type: "expense", category: "餐飲", amount: -40, currency: "TWD", flow_class: "external", description: "[記帳署] 朋友的份", status: "active", request_id: "bk-ar2", created_by: "記帳署" }
@@ -1520,6 +1596,11 @@
     salarySyncable: salarySyncable,
     stampSalaryEdit: stampSalaryEdit,
     externalLedgerRows: externalLedgerRows,
+    isBkRequestId: isBkRequestId,
+    bkRangeForMonths: bkRangeForMonths,
+    shiftMonthKey: shiftMonthKey,
+    mergeBkRange: mergeBkRange,
+    bkDuplicates: bkDuplicates,
     spendCategory: spendCategory,
     monthSpending: monthSpending,
     creditCardBalances: creditCardBalances,
